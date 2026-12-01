@@ -1,0 +1,140 @@
+name: ERSEM batch scientific GC
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tests/ersem_batch.py'
+      - 'tests/ersem12_exposure.py'
+      - '.github/workflows/ersem-batch.yml'
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build pinned native PyFABM
+        run: |
+          git clone https://github.com/PlymouthMarineLaboratory/ersem.git ersem
+          git -C ersem checkout --detach 553dca844e037db252de88e97f2188ba92e92c4e
+          git clone https://github.com/fabm-model/fabm.git fabm
+          git -C fabm checkout --detach 2926fb6a2b3471036d893f78ea8e76cb1f278619
+          python -m pip install numpy wheel pyyaml
+          cp ersem/github-actions/pyfabm-ersem/setup.cfg fabm/setup.cfg
+          cd fabm
+          python -m pip install .
+      - name: Evaluate independent scientific contracts
+        run: python tests/ersem_batch.py --ersem ersem --config-index ${{ matrix.config }} --output results/summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: contracts-${{ matrix.config }}
+          path: results/summary.json
+          if-no-files-found: warn
+  exposure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, oxygen_candidate]
+        dt: [900, 300]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gfortran cmake libnetcdff-dev libnetcdf-dev
+          python -m pip install numpy pyyaml netCDF4
+      - name: Checkout pinned upstream and forcing
+        run: |
+          git clone https://github.com/PlymouthMarineLaboratory/ersem.git ersem
+          git -C ersem checkout --detach 553dca844e037db252de88e97f2188ba92e92c4e
+          git clone https://github.com/fabm-model/fabm.git fabm
+          git -C fabm checkout --detach 2926fb6a2b3471036d893f78ea8e76cb1f278619
+          git clone https://github.com/gotm-model/code.git gotm
+          git -C gotm checkout --detach 8447400ab32a3681df454c7a18bf10efaaebb684
+          git -C gotm submodule update --init --recursive
+          git clone https://github.com/PlymouthMarineLaboratory/ersem-setups.git setups
+          git -C setups checkout --detach 545b4dadb6bdd2387374adcf995c8e0289948faa
+      - name: Apply isolated experimental correction (candidate only)
+        if: matrix.variant == 'oxygen_candidate'
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("ersem/src/mesozooplankton.F90")
+          s=p.read_text()
+          anchor="            _SET_ODE_(self%id_O3c,fZIO3c/CMass)"
+          assert s.count(anchor)==1
+          p.write_text(s.replace(anchor,anchor+"\n            _SET_ODE_(self%id_O2o,-fZIO3c*self%urB1_O2)"))
+          PY
+          git -C ersem diff --check
+          git -C ersem diff
+      - name: Build upstream GOTM
+        run: |
+          cmake -S gotm -B build -DFABM_BASE="$PWD/fabm" -DFABM_ERSEM_BASE="$PWD/ersem" -DCMAKE_INSTALL_PREFIX="$PWD/install" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 2
+          cmake --install build
+      - name: Run complete official four-year L4 case
+        env:
+          DT: ${{ matrix.dt }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          mkdir -p results
+          cp ersem/testcases/fabm-ersem-26.02-dvm.yaml setups/L4/fabm.yaml
+          python tests/ersem12_exposure.py prepare setups/L4 --dt "$DT"
+          (cd setups/L4 && ../../install/bin/gotm --ignore_unknown_config) > results/host.log 2>&1 || { tail -n 80 results/host.log; exit 1; }
+          python tests/ersem12_exposure.py inspect setups/L4 --dt "$DT" --variant "$VARIANT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exposure-${{ matrix.variant }}-${{ matrix.dt }}
+          path: |
+            results/summary.json
+            results/series.npz
+            results/host.log
+          if-no-files-found: warn
+  compare:
+    needs: [exposure]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: exposure-*
+          path: evidence
+      - name: Compare paired model trajectories
+        run: |
+          python -m pip install numpy
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          out={}
+          for dt in (900,300):
+              a=np.load(f"evidence/exposure-baseline-{dt}/series.npz")
+              b=np.load(f"evidence/exposure-oxygen_candidate-{dt}/series.npz")
+              assert np.array_equal(a["days"],b["days"])
+              diff=b["oxygen"]-a["oxygen"]
+              avg=b["avg"]-a["avg"]
+              out[str(dt)]={"max_absolute_cell_oxygen_change":float(np.max(np.abs(diff))),"mean_absolute_cell_oxygen_change":float(np.mean(np.abs(diff))),"mean_column_oxygen_change":float(np.mean(avg)),"max_absolute_column_oxygen_change":float(np.max(np.abs(avg))),"baseline_cells_below_63_mmol_m3":int(np.sum(a["oxygen"]<63)),"candidate_cells_below_63_mmol_m3":int(np.sum(b["oxygen"]<63))}
+          print(json.dumps(out,indent=2))
+          Path("comparison.json").write_text(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oxygen-comparison
+          path: comparison.json
