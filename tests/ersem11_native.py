@@ -16,6 +16,9 @@ ENV = {
     "practical_salinity": 35., "pressure": 10.,
     "density": 1035., "mole_fraction_of_carbon_dioxide_in_air": 280.,
     "absorption_of_silt": .07, "bottom_stress": 0.,
+    # Blackford standard-light uses concentration (mg/m3) rather than attenuation.
+    # Its EPSESS = 4e-5 m2/mg, so 1750 mg/m3 yields the same 0.07 m^-1.
+    "mass_concentration_of_silt": 1750.,
     "cell_thickness": 1.,
 }
 CONFIGS = [
