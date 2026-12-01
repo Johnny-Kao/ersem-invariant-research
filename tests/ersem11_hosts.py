@@ -11,14 +11,26 @@ FIELDS = ["ben_col_D1m", "ben_col_D2m", "K3_n", "K4_n", "G2_o", "O2_o", "N3_n"]
 def prepare(host, folder, dt):
     if host == "gotm":
         p = folder / "gotm.yaml"
-        d = yaml.safe_load(p.read_text())
-        d["time"]["dt"] = dt
-        d["output"] = {"geometry": {
+        # GOTM's Fortran YAML accepts unquoted wildcard scalars that PyYAML
+        # treats as aliases. Preserve the upstream input verbatim except dt
+        # and the final output section (validated by exact anchors).
+        import re
+        raw = p.read_text()
+        raw, n = re.subn(r"(?m)^(   dt:\s*)[0-9.]+", lambda m: m[1]+str(dt), raw)
+        if n != 1:
+            raise RuntimeError("Expected exactly one time-step setting")
+        matches = list(re.finditer(r"(?m)^output:\s*(?:#.*)?$", raw))
+        if len(matches) != 1:
+            raise RuntimeError("Expected one output section")
+        prefix = raw[:matches[0].start()]
+        if re.search(r"(?m)^\S", raw[matches[0].end():]):
+            raise RuntimeError("Output section must be the final top-level section")
+        output = {"output": {"geometry": {
             "format": "netcdf", "time_unit": "dt", "time_step": 1,
             "time_method": "point", "xtype": "double", "sync_interval": 0,
             "variables": [{"source": name, "time_method": "point"} for name in FIELDS[:2]]
-        }}
-        p.write_text(yaml.safe_dump(d, sort_keys=False))
+        }}}
+        p.write_text(prefix + yaml.safe_dump(output, sort_keys=False))
     else:
         p = folder / "run.nml"
         import re
