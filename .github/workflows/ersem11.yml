@@ -1,0 +1,48 @@
+name: ERSEM-11 native GC
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tests/ersem11_native.py'
+      - '.github/workflows/ersem11.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [0, 1, 2]
+        dt: [300, 60]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Checkout exact upstream revisions
+        run: |
+          git clone https://github.com/PlymouthMarineLaboratory/ersem.git ersem
+          git -C ersem checkout --detach 553dca844e037db252de88e97f2188ba92e92c4e
+          git clone https://github.com/fabm-model/fabm.git fabm
+          git -C fabm checkout --detach 2926fb6a2b3471036d893f78ea8e76cb1f278619
+          git -C ersem rev-parse HEAD
+          git -C fabm rev-parse HEAD
+      - name: Build native PyFABM with ERSEM
+        run: |
+          python -m pip install numpy wheel pyyaml
+          cp ersem/github-actions/pyfabm-ersem/setup.cfg fabm/setup.cfg
+          cd fabm
+          python -m pip install .
+      - name: Evaluate ordered-layer invariant
+        run: |
+          python tests/ersem11_native.py --ersem ersem --config-index ${{ matrix.config }} --dt ${{ matrix.dt }} --days 14 --output results/summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ersem11-config-${{ matrix.config }}-dt-${{ matrix.dt }}
+          path: results/summary.json
+          if-no-files-found: warn
