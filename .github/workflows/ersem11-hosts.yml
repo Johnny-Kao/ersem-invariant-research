@@ -1,0 +1,81 @@
+name: ERSEM-11 native host GC
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tests/ersem11_hosts.py'
+      - '.github/workflows/ersem11-hosts.yml'
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: gotm
+            dt: 900
+          - host: gotm
+            dt: 300
+          - host: fabm0d
+            dt: 1800
+          - host: fabm0d
+            dt: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gfortran cmake libnetcdff-dev libnetcdf-dev
+          python -m pip install numpy pyyaml netCDF4
+      - name: Checkout exact upstream revisions and forcing data
+        run: |
+          git clone https://github.com/PlymouthMarineLaboratory/ersem.git ersem
+          git -C ersem checkout --detach 553dca844e037db252de88e97f2188ba92e92c4e
+          git clone https://github.com/fabm-model/fabm.git fabm
+          git -C fabm checkout --detach 2926fb6a2b3471036d893f78ea8e76cb1f278619
+          git clone https://github.com/gotm-model/code.git gotm
+          git -C gotm checkout --detach 8447400ab32a3681df454c7a18bf10efaaebb684
+          git -C gotm submodule update --init --recursive
+          git clone https://github.com/PlymouthMarineLaboratory/ersem-setups.git setups
+          git -C setups checkout --detach 545b4dadb6bdd2387374adcf995c8e0289948faa
+      - name: Build upstream host
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          if [ "$HOST" = gotm ]; then
+            cmake -S gotm -B build -DFABM_BASE="$PWD/fabm" -DFABM_ERSEM_BASE="$PWD/ersem" -DCMAKE_INSTALL_PREFIX="$PWD/install" -DCMAKE_BUILD_TYPE=Release
+          else
+            cmake -S fabm/src/drivers/0d -B build -DGOTM_BASE="$PWD/gotm" -DFABM_ERSEM_BASE="$PWD/ersem" -DCMAKE_INSTALL_PREFIX="$PWD/install" -DCMAKE_BUILD_TYPE=Release
+          fi
+          cmake --build build --parallel 2
+          cmake --install build
+      - name: Run upstream native integration
+        env:
+          HOST: ${{ matrix.host }}
+          DT: ${{ matrix.dt }}
+        run: |
+          mkdir -p results
+          if [ "$HOST" = gotm ]; then
+            cp ersem/testcases/fabm-ersem-26.02-dvm.yaml setups/L4/fabm.yaml
+            python tests/ersem11_hosts.py prepare gotm setups/L4 --dt "$DT"
+            (cd setups/L4 && ../../install/bin/gotm --ignore_unknown_config) > results/host.log 2>&1 || { tail -n 80 results/host.log; exit 1; }
+            python tests/ersem11_hosts.py inspect gotm setups/L4
+          else
+            python tests/ersem11_hosts.py prepare fabm0d setups/0d-aquarium --dt "$DT"
+            (cd setups/0d-aquarium && ../../install/bin/fabm0d -y ../../ersem/testcases/fabm-ersem-26.02-dvm.yaml) > results/host.log 2>&1 || { tail -n 80 results/host.log; exit 1; }
+            python tests/ersem11_hosts.py inspect fabm0d setups/0d-aquarium
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ersem11-host-${{ matrix.host }}-${{ matrix.dt }}
+          path: |
+            results/summary.json
+            results/host.log
+          if-no-files-found: warn
