@@ -34,22 +34,27 @@ def value(m,name):
 def state(m):
     return {v.name:float(v.value) for v in m.state_variables}
 
-def budget(m):
-    # FABM's conserved quantities are linear aggregate stocks. Determine
-    # their coefficients by perturbing one physical state at a time.
+def budget(m, data):
+    # Independent pelagic inventory weights from ERSEM constituent registration
+    # (mg C / 12.011, mmol N/P/Si, and Z4 fixed N:C and P:C quotas).
+    # Boundary exchanges are disabled; only interior state tendencies are used.
     initial=state(m)
     names=list(initial)
-    base=np.asarray(m.get_conserved_quantities()).reshape(-1)
-    weights=[]
-    for v in m.state_variables:
-        x=initial[v.name]
-        v.value=x+1.
-        weights.append(np.asarray(m.get_conserved_quantities()).reshape(-1)-base)
-        v.value=x
-    W=np.asarray(weights).T
-    if not np.isfinite(W).all() or not np.any(W):
-        raise RuntimeError("Invalid aggregate coefficients")
-    quantities=[v.name for v in m.conserved_quantities]
+    quantities=["total_carbon","total_nitrogen","total_phosphorus","total_silicate"]
+    W=np.zeros((4,len(names)))
+    interior={v.name for v in m.interior_state_variables}
+    for i,k in enumerate(names):
+        if k not in interior: continue
+        inst,_,var=k.partition("/")
+        if var=="c":
+            W[0,i]=1. if inst=="O3" else 1./12.011
+            if data["instances"].get(inst,{}).get("model")=="ersem/mesozooplankton":
+                params=data["instances"][inst]["parameters"]
+                W[1,i]=params["qnc"];W[2,i]=params["qpc"]
+        elif var in ("n","p","s"):
+            W[{"n":1,"p":2,"s":3}[var],i]=1.
+    if not np.all(np.any(W,axis=1)):
+        raise RuntimeError("Missing interior inventory pools")
     scenarios=[("official",{}),("low_nutrients",{"N1/p":.01,"N3/n":.1,"N4/n":.1,"N5/s":.1}),
                ("silicate_depletion",{"N5/s":0.}),("low_oxygen",{"O2/o":5.}),
                ("high_prey",{"P1/c":300.,"P1/n":3.78,"P1/p":.2358,"P1/Chl":3.}),
@@ -96,6 +101,11 @@ def overwinter(data,folder):
 def carbonate(data,folder):
     o=copy.deepcopy(data["instances"]["O3"])
     o["parameters"]["iswASFLUX"]=0
+    # Controlled dynamic TA probe, including for the Blackford empirical TA setup.
+    o["parameters"]["iswtalk"]=5
+    o["parameters"].pop("iswbioalk",None)
+    o["initialization"].pop("bioalk",None)
+    o["initialization"]["TA"]=2300.
     o.pop("coupling",None)
     m=model({"instances":{"O3":o}},folder,"carbonate")
     cases=[]
@@ -131,6 +141,12 @@ def carbonate(data,folder):
 
 def calcite(data,folder):
     d=copy.deepcopy(data)
+    # Controlled dynamic TA and hyperbolic branch; not the official configuration.
+    o=d["instances"]["O3"]
+    o["parameters"]["iswtalk"]=5
+    o["parameters"].pop("iswbioalk",None)
+    o["initialization"].pop("bioalk",None)
+    o["initialization"]["TA"]=2300.
     for name in ("L2","bL2"):
         p=d["instances"][name]["parameters"]
         p["iswcal"]=2;p["KcalomX"]=.5
@@ -143,7 +159,6 @@ def calcite(data,folder):
         dy=rates(m)
         omega=value(m,"O3/Om_cal")
         diss=value(m,"L2/L2O3c")
-        bdiss=value(m,"bL2/dissolution") if False else None
         out.append({"TA":ta,"omega":omega,"pelagic_dissolution":diss,"above_saturation_dissolution":bool(omega>1. and diss< -1e-9),"finite_rates":bool(np.isfinite(dy).all()),"nondefault":True})
     return out
 
@@ -153,7 +168,7 @@ def main():
     for k in ("dm","dw","db"):data["instances"].pop(k,None)
     folder=a.output.parent;folder.mkdir(parents=True,exist_ok=True)
     results={}
-    tests={"pelagic_budget":lambda:budget(model(data,folder,"budget")),"ERSEM-12":lambda:overwinter(data,folder),"carbonate_closure":lambda:carbonate(data,folder),"ERSEM-13_nondefault":lambda:calcite(data,folder)}
+    tests={"pelagic_budget":lambda:budget(model(data,folder,"budget"),data),"ERSEM-12":lambda:overwinter(data,folder),"carbonate_closure":lambda:carbonate(data,folder),"ERSEM-13_nondefault":lambda:calcite(data,folder)}
     for name,fn in tests.items():
         try: results[name]={"status":"evaluated","result":fn()}
         except Exception as e: results[name]={"status":"test_error","error":repr(e)}
